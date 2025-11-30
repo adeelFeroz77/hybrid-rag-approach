@@ -1,0 +1,124 @@
+services:
+  # -------------------
+  # Redis (Celery broker)
+  # -------------------
+  redis:
+    image: redis:7-alpine
+    container_name: rag_redis
+    ports:
+      - "6379:6379"
+
+  # -------------------
+  # ElasticSearch
+  # -------------------
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:9.2.1
+    container_name: rag_es
+    environment:
+      - discovery.type=single-node
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+      - xpack.security.enabled=false
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    volumes:
+      - esdata:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+
+  # -------------------
+  # Chroma Vector DB
+  # -------------------
+  chroma:
+    image: chromadb/chroma:0.4.24
+    container_name: rag_chroma
+    environment:
+      - IS_PERSISTENT=TRUE
+      - PERSIST_DIRECTORY=/chroma/chroma
+      - ANONYMIZED_TELEMETRY=FALSE
+    volumes:
+      - chromadata:/chroma/chroma
+    ports:
+      - "8000:8000"
+
+  # -------------------
+  # Ollama (Local LLM)
+  # -------------------
+  ollama:
+    image: ollama/ollama:latest
+    container_name: rag_ollama
+    volumes:
+      - ollama_data:/root/.ollama
+    ports:
+      - "11434:11434"
+    restart: unless-stopped
+
+  # -------------------
+  # FastAPI Backend
+  # -------------------
+  backend:
+    build:
+      context: ./backend
+    container_name: rag_backend
+    command: bash -c "sleep 10 && uvicorn app.main:app --host 0.0.0.0 --port 8002 --reload"
+    volumes:
+      - ./backend:/app
+    env_file:
+      - ./.env
+    ports:
+      - "8002:8002"
+    depends_on:
+      redis:
+        condition: service_started
+      elasticsearch:
+        condition: service_healthy
+      chroma:
+        condition: service_started
+    restart: on-failure
+
+  # -------------------
+  # Celery Worker
+  # -------------------
+  worker:
+    build:
+      context: ./backend
+    container_name: rag_worker
+    command: bash -c "sleep 15 && celery -A celery_worker.celery worker --loglevel=info"
+    volumes:
+      - ./backend:/app
+    env_file:
+      - ./.env
+    depends_on:
+      redis:
+        condition: service_started
+      elasticsearch:
+        condition: service_healthy
+      chroma:
+        condition: service_started
+    restart: on-failure
+
+  # -------------------
+  # Streamlit Frontend
+  # -------------------
+  streamlit:
+    build:
+      context: ./frontend
+    container_name: rag_streamlit
+    volumes:
+      - ./frontend:/app
+    working_dir: /app
+    command: streamlit run streamlit_app.py --server.port 8501 --server.address 0.0.0.0
+    ports:
+      - "8501:8501"
+    depends_on:
+      - backend
+    environment:
+      - API_BASE_URL=http://backend:8002/api/v1
+
+volumes:
+  esdata:
+  chromadata:
+  ollama_data:
